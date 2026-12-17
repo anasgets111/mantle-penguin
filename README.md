@@ -3,12 +3,12 @@
 A desktop penguin with no function, built on the [Mantle](https://github.com/anasgets111/mantle)
 shell engine in one Lua file.
 
-Every 20–90 s (by default) Pip waddles in from the side or peeks up from the bottom edge, does one to three of
-32 antics, maybe says something, and leaves. Grab it and throw it while it's out; click it for a
-giggle, or to wake it up when it dozes off. Right-click it to hide it for an hour, until tomorrow
-morning, or to close it; a hide is saved, so it lasts across restarts. The same menu sets how
-often it shows up: the shortest and longest wait between visits, from 10 s to 1 h. While hidden, its panel is
-unmapped, so nothing is drawn or composited.
+Every 20–90 s (by default) Pip waddles in from the side or peeks up from the bottom edge, does one
+to three of 32 antics, maybe says something, and leaves. Grab it and throw it while it's out; click
+it for a giggle, or to wake it up when it dozes off. Right-click it to hide it for an hour, until
+tomorrow morning, or to close it; a hide is saved, so it lasts across restarts. The same menu sets
+how often it shows up: the shortest and longest wait between visits, from 10 s to 1 h. While hidden,
+its panel is unmapped, so nothing is drawn or composited.
 
 ## Run it
 
