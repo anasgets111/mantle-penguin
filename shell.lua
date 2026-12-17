@@ -1,12 +1,14 @@
 -- Pip: a desktop penguin with no function. Most of the time it is hidden below the screen edge or
--- off to the side; every 20-90 s it waddles in or peeks up, does one to three silly things, may say
+-- off to the side; every 20-90 s (set from its right-click menu) it waddles in or peeks up, does one to three silly things, may say
 -- something, and leaves. Grab and throw it while it is out; click it for a giggle, or to wake it.
 -- Hidden, its panel is unmapped: nothing is drawn, animated or composited. Each visit maps it again on
 -- the output the compositor picks.
 
 fonts { "Noto Sans" }
 
-local VISIT_MIN, VISIT_MAX = 20000, 90000 -- ms hidden between visits
+-- Seconds hidden between visits: a random wait between the two, both picked from these steps in the
+-- right-click menu and saved with the snooze. 20 and 90 are the defaults.
+local VISIT_STEPS = { 10, 20, 30, 60, 90, 120, 300, 600, 900, 1800, 3600 }
 local GAP_MIN, GAP_MAX = 2500, 6500 -- ms between antics
 local STAY_MIN, STAY_MAX = 4000, 8000 -- ms on the floor after a throw before it leaves
 local SLEEP_MS = 25000 -- asleep this long unless poked, then it tucks itself away
@@ -42,7 +44,56 @@ local mood = state("mascot_mood", "normal")
 local antic = state("mascot_antic", "")
 local asleep = state("mascot_asleep", false)
 -- Snooze survives restarts and reboots: an absolute os.time() deadline, 0 when awake.
-local store = persistent_table { path = "~/.local/state/pip-penguin/state.json", defaults = { snooze_until = 0 } }
+local store = persistent_table {
+    path = "~/.local/state/pip-penguin/state.json",
+    defaults = { snooze_until = 0, visit_min = 20, visit_max = 90 },
+}
+-- A write reaches the store's signals a turn later, so the menu's pick is held here meanwhile (and for
+-- the rest of the session); `nil` reads the file.
+local visit_pick = state("pip_visit_pick", nil)
+
+local function nearest_step(sec)
+    local best = 1
+    for i, v in ipairs(VISIT_STEPS) do
+        if math.abs(v - sec) < math.abs(VISIT_STEPS[best] - sec) then best = i end
+    end
+    return best
+end
+
+-- { min, max } in seconds, snapped to a step, min never above max.
+local visit = computed({ store.visit_min, store.visit_max, visit_pick }, function(a, b, pick)
+    if pick then return pick end
+    local lo = VISIT_STEPS[nearest_step(tonumber(a) or 20)]
+    local hi = VISIT_STEPS[nearest_step(tonumber(b) or 90)]
+    return { min = lo, max = math.max(lo, hi) }
+end)
+
+local function set_visit(lo, hi)
+    visit_pick:set({ min = lo, max = hi })
+    store:set("visit_min", lo)
+    store:set("visit_max", hi)
+end
+
+-- One step of `which` ("min" or "max") by `dir` (-1 or 1); the other end follows so min <= max.
+local function step_visit(which, dir)
+    local v = visit:get()
+    local i = math.max(1, math.min(#VISIT_STEPS, nearest_step(v[which]) + dir))
+    local lo, hi = v.min, v.max
+    if which == "min" then
+        lo = VISIT_STEPS[i]
+        hi = math.max(hi, lo)
+    else
+        hi = VISIT_STEPS[i]
+        lo = math.min(lo, hi)
+    end
+    set_visit(lo, hi)
+end
+
+local function visit_label(sec)
+    if sec < 120 then return sec .. " s" end
+    if sec < 3600 then return math.floor(sec / 60) .. " min" end
+    return math.floor(sec / 3600) .. " h"
+end
 local menu_open = state("pip_menu_open", false)
 local menu_at = state("pip_menu_at", { x = 0, y = 0, width = 1, height = 1 })
 
@@ -1045,7 +1096,8 @@ end
 
 function schedule_visit(ms)
     if visit_timer then visit_timer:cancel() end
-    visit_timer = timer(ms or math.random(VISIT_MIN, VISIT_MAX), appear)
+    local v = visit:get()
+    visit_timer = timer(ms or math.random(v.min * 1000, v.max * 1000), appear)
 end
 
 -- `mantle set mascot_present true|false` starts or ends a visit.
@@ -1111,7 +1163,18 @@ action("snooze", function(arg)
     return deadline_set
 end)
 action("wake", function() wake(); return "awake" end)
-action("status", function() return { out = out, snooze_until = deadline_set or store.snooze_until:get() or 0, now = os.time() } end)
+-- `mantle call interval MIN MAX` in seconds, each snapped to the nearest menu step.
+action("interval", function(lo, hi)
+    lo = VISIT_STEPS[nearest_step(tonumber(lo) or 20)]
+    hi = VISIT_STEPS[nearest_step(tonumber(hi) or lo)]
+    set_visit(lo, math.max(lo, hi))
+    return visit:get()
+end)
+action("status", function()
+    local v = visit:get()
+    return { out = out, snooze_until = deadline_set or store.snooze_until:get() or 0, now = os.time(),
+        visit_min = v.min, visit_max = v.max }
+end)
 
 -- Menu open: Pip holds still; closed without a choice, the visit carries on.
 menu_open:on_change(function(on)
@@ -1740,6 +1803,46 @@ local function menu_row(label, fn)
     }
 end
 
+local function step_button(id, glyph, fn)
+    local hovered = hover("pip.menu." .. id)
+    return rect {
+        width = 26,
+        height = 26,
+        radius = 13,
+        align_v = "center",
+        background = hovered:map(function(h) return h and "#D6E0F2" or "#EEF1F6" end),
+        hover = hovered,
+        accessible_name = id,
+        on_click = fn,
+        children = {
+            text { content = glyph, font_size = 15, foreground = "#1F2431", align_h = "center", align_v = "center" },
+        },
+    }
+end
+
+-- "Every at least [-] 20 s [+]": stepping keeps the menu open so both ends can be set in one go.
+local function stepper_row(label, which)
+    return row {
+        width = "fill",
+        height = 34,
+        padding = { left = 12, right = 6 },
+        spacing = 4,
+        children = {
+            text { content = label, font_size = 14, foreground = "#1F2431", width = "fill", align_v = "center" },
+            step_button(which .. ".less", "−", function() step_visit(which, -1) end),
+            text {
+                content = visit:map(function(v) return visit_label(v[which]) end),
+                font_size = 14,
+                foreground = "#1F2431",
+                width = 56,
+                text_align = "center",
+                align_v = "center",
+            },
+            step_button(which .. ".more", "+", function() step_visit(which, 1) end),
+        },
+    }
+end
+
 local menu = popup {
     id = "pip-menu",
     parent = "mascot",
@@ -1750,7 +1853,7 @@ local menu = popup {
     offset = { y = -6 },
     on_dismiss = function() menu_open:set(false) end,
     child = column {
-        width = 220,
+        width = 260,
         padding = 8,
         spacing = 2,
         radius = 14,
@@ -1761,6 +1864,15 @@ local menu = popup {
             menu_row("Hide for 1 hour", function() snooze_until(os.time() + 3600) end),
             menu_row("Hide until tomorrow", function() snooze_until(tomorrow_morning()) end),
             menu_row("Close Pip", quit),
+            rect { width = "fill", height = 1, margin = { top = 4, bottom = 4 }, background = "#1F24311A" },
+            text {
+                content = "Shows up every",
+                font_size = 12,
+                foreground = "#5A6275",
+                padding = { left = 12, top = 2, bottom = 2 },
+            },
+            stepper_row("At least", "min"),
+            stepper_row("At most", "max"),
         },
     },
 }
