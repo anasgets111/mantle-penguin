@@ -25,3 +25,7 @@ Needs Mantle 0.17 or later and a compositor with layer-shell (niri, Hyprland, Sw
 ```
 
 Or run it directly with `mantle -c . -d`.
+
+## License
+
+[MIT](LICENSE).
