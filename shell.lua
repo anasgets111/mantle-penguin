@@ -41,6 +41,10 @@ local squish = state("mascot_squish", { x = 1, y = 1 })
 local mood = state("mascot_mood", "normal")
 local antic = state("mascot_antic", "")
 local asleep = state("mascot_asleep", false)
+-- Snooze survives restarts and reboots: an absolute os.time() deadline, 0 when awake.
+local store = persistent_table { path = "~/.local/state/pip-penguin/state.json", defaults = { snooze_until = 0 } }
+local menu_open = state("pip_menu_open", false)
+local menu_at = state("pip_menu_at", { x = 0, y = 0, width = 1, height = 1 })
 
 local at = pointer("screen")
 local screen = geometry("screen")
@@ -948,7 +952,7 @@ local function hide()
 end
 
 function leave()
-    if grab:get() or not out then return end
+    if grab:get() or not out or menu_open:get() then return end
     leaving = true
     local s, r = screen:get(), rest:get()
     if math.random() < 0.5 and r.y <= floor_y(s) + 2 then
@@ -963,8 +967,14 @@ function leave()
     end
 end
 
+local visits = 0
 local function arrived()
-    if math.random() < 0.5 then chatter() end
+    visits = visits + 1
+    if visits == 1 or math.random() < 0.1 then
+        speak("psst: right-click me to hide me")
+    elseif math.random() < 0.5 then
+        chatter()
+    end
     next_step()
 end
 
@@ -1012,17 +1022,37 @@ local function enter(tries)
     end
 end
 
+local visit_timer
+-- A persistent_table write reaches its signal a turn later, so a deadline set this turn is mirrored
+-- here; until then the stored value (the default 0 before the file's first push) is read.
+local deadline_set
+local function snoozed_for()
+    local d = deadline_set or store.snooze_until:get() or 0
+    return math.max(0, d - os.time())
+end
+
 local function appear()
+    if out then return end
+    local wait = snoozed_for()
+    if wait > 0 then
+        visit_timer = timer(math.min(wait * 1000, 300000), appear) -- re-read the wall clock every 5 min: suspend
+        return
+    end
     out, leaving, left, on_done = true, false, math.random(1, 3), nil
     present:set(true)
     later(120, function() enter(1) end)
 end
 
-function schedule_visit() timer(math.random(VISIT_MIN, VISIT_MAX), appear) end
+function schedule_visit(ms)
+    if visit_timer then visit_timer:cancel() end
+    visit_timer = timer(ms or math.random(VISIT_MIN, VISIT_MAX), appear)
+end
 
 -- `mantle set mascot_present true|false` starts or ends a visit.
 present:on_change(function(on)
     if on and not out then
+        deadline_set = 0 -- an explicit summon ends a snooze
+        store:set("snooze_until", 0)
         appear()
     elseif not on and out then
         hide()
@@ -1040,6 +1070,59 @@ local function stop(local_pt)
         rest:set(drawn_at(local_pt))
     end
 end
+
+-- Snooze and quit ----------------------------------------------------------------------------------
+
+local function tomorrow_morning()
+    local t = os.date("*t")
+    t.day, t.hour, t.min, t.sec = t.day + 1, 8, 0, 0
+    return os.time(t) -- os.time normalises day 32 into the next month
+end
+
+local function snooze_until(deadline)
+    deadline_set = deadline
+    store:set("snooze_until", deadline)
+    if out then leaving = true end -- so closing the menu does not queue a second leave
+    menu_open:set(false)
+    if out then
+        speak("ok, see you later!")
+        later(900, leave)
+    else
+        schedule_visit(1) -- re-arm: appear() sees the deadline and sleeps until it
+    end
+end
+
+local function wake()
+    deadline_set = 0
+    store:set("snooze_until", 0)
+    if not out then schedule_visit(500) end
+end
+
+local function quit()
+    leaving = true
+    menu_open:set(false)
+    -- pip.sh exports the binary it ran (./bin/mantle or the installed one).
+    process.detach(os.getenv("PIP_MANTLE") or "mantle", { "stop", "--pid", tostring(mantle.pid) })
+end
+
+-- `mantle -c <dir> call snooze 60` (minutes, default 60), `call snooze tomorrow`, `call wake`, `call status`.
+action("snooze", function(arg)
+    if arg == "tomorrow" then snooze_until(tomorrow_morning()) else snooze_until(os.time() + 60 * (tonumber(arg) or 60)) end
+    return deadline_set
+end)
+action("wake", function() wake(); return "awake" end)
+action("status", function() return { out = out, snooze_until = deadline_set or store.snooze_until:get() or 0, now = os.time() } end)
+
+-- Menu open: Pip holds still; closed without a choice, the visit carries on.
+menu_open:on_change(function(on)
+    if on then
+        stop()
+        asleep:set(false)
+        mood:set("normal")
+    elseif out and not leaving then
+        next_step()
+    end
+end)
 
 -- Grab and throw ------------------------------------------------------------------------------------
 
@@ -1106,7 +1189,7 @@ local function drag(_, local_pt, phase, _, velocity)
     end
 end
 
--- Clicks: left giggles (or wakes it), four quick ones make it cross, right chats, double spins ------
+-- Clicks: left giggles (or wakes it), four quick ones make it cross, right opens the menu, double spins
 
 local pokes, poke_reset = 0, nil
 local function poke(_, button, local_pt)
@@ -1117,9 +1200,9 @@ local function poke(_, button, local_pt)
     stop(local_pt)
     left = 0
     if button == "right" then
-        asleep:set(false)
-        chatter()
-        return play("hop")
+        local d = drawn_at(local_pt)
+        menu_at:set({ x = math.max(0, d.x), y = math.max(0, d.y), width = W, height = H })
+        return menu_open:set(true)
     end
     pokes = pokes + 1
     if poke_reset then poke_reset:cancel() end
@@ -1642,7 +1725,48 @@ end)
 
 schedule_visit()
 
+local function menu_row(label, fn)
+    local hovered = hover("pip.menu." .. label)
+    return rect {
+        width = "fill",
+        height = 34,
+        radius = 8,
+        padding = { left = 12, right = 12 },
+        background = hovered:map(function(h) return h and "#E8EEF8" or "#00000000" end),
+        hover = hovered,
+        accessible_name = label,
+        on_click = fn,
+        children = { text { content = label, font_size = 14, foreground = "#1F2431", align_v = "center" } },
+    }
+end
+
+local menu = popup {
+    id = "pip-menu",
+    parent = "mascot",
+    visible = menu_open,
+    anchor_rect = menu_at,
+    anchor = "top",
+    gravity = "top",
+    offset = { y = -6 },
+    on_dismiss = function() menu_open:set(false) end,
+    child = column {
+        width = 220,
+        padding = 8,
+        spacing = 2,
+        radius = 14,
+        background = "#FFFFFF",
+        border_color = "#1F243133",
+        border_width = 1,
+        children = {
+            menu_row("Hide for 1 hour", function() snooze_until(os.time() + 3600) end),
+            menu_row("Hide until tomorrow", function() snooze_until(tomorrow_morning()) end),
+            menu_row("Close Pip", quit),
+        },
+    },
+}
+
 return {
+    menu,
     panel {
         id = "mascot",
         layer = "top",

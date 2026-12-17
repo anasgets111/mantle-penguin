@@ -18,12 +18,25 @@ cat > "$file" <<DESKTOP
 Type=Application
 Name=Pip the Penguin
 GenericName=Desktop mascot
-Comment=A penguin that wanders onto your screen now and then. Launch again to send it home.
+Comment=A penguin that wanders onto your screen now and then. Right-click Pip to hide or close it.
 Exec="$dir/pip.sh"
 Icon=$dir/pip.svg
 Terminal=false
 Categories=Amusement;Game;
 Keywords=penguin;mascot;tux;pet;
+Actions=snooze-hour;snooze-tomorrow;quit;
+
+[Desktop Action snooze-hour]
+Name=Hide Pip for 1 hour
+Exec="$dir/pip.sh" snooze 60
+
+[Desktop Action snooze-tomorrow]
+Name=Hide Pip until tomorrow
+Exec="$dir/pip.sh" snooze tomorrow
+
+[Desktop Action quit]
+Name=Close Pip
+Exec="$dir/pip.sh" quit
 DESKTOP
 command -v update-desktop-database >/dev/null && update-desktop-database "$apps" 2>/dev/null || true
 echo "wrote $file"
